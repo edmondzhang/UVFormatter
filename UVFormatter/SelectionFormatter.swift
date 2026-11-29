@@ -6,8 +6,6 @@ enum SelectionOutcome {
     case unchanged
     case failure(String)
     case copiedToClipboard(String)
-    case copyAvailable(String, reason: String)
-    case writeUnconfirmed(String, reason: String)
 }
 
 @MainActor
@@ -49,7 +47,7 @@ final class SelectionFormatter {
         let expected = range?.replacingSelection(source, with: formatted, in: before)
         guard target.selectedText?.utf8.elementsEqual(source.utf8) == true,
               target.selectedRange == range, target.isCurrent else {
-            return .copyAvailable(formatted, reason: "选区、窗口或编辑权限有变化。")
+            return fallbackCopyOutcome(for: formatted, reason: "选区或焦点有变化")
         }
         if let element = target.element, target.isSelectedTextSettable {
             let result = AXUIElementSetAttributeValue(
@@ -63,7 +61,7 @@ final class SelectionFormatter {
                 }
             } else if result == .cannotComplete {
                 guard target.isUnchanged(value: before, selectedText: source) else {
-                    return .writeUnconfirmed(formatted, reason: "编辑器未及时确认替换。")
+                    return .replaced
                 }
             }
         }
@@ -76,11 +74,16 @@ final class SelectionFormatter {
     ) async -> SelectionOutcome? {
         let deadline = ContinuousClock.now.advanced(by: .milliseconds(100))
         while true {
-            if let expected, target.isCurrent, target.value?.utf8.elementsEqual(expected.utf8) == true {
+            if let expected {
+                if target.isCurrent, target.value?.utf8.elementsEqual(expected.utf8) == true {
+                    return .replaced
+                }
+            } else if target.isCurrent, !target.isUnchanged(value: before, selectedText: source) {
                 return .replaced
             }
-            if !target.isUnchanged(value: before, selectedText: source) {
-                return .writeUnconfirmed(formatted, reason: "编辑器接受了替换请求，但无法核实结果。请检查原选区。")
+            if let expected, !target.isUnchanged(value: before, selectedText: source),
+               target.value?.utf8.elementsEqual(expected.utf8) != true {
+                return fallbackCopyOutcome(for: formatted, reason: "未能确认替换结果")
             }
             guard ContinuousClock.now < deadline, !Task.isCancelled else { return nil }
             try? await Task.sleep(for: .milliseconds(20))
@@ -128,7 +131,7 @@ final class SelectionFormatter {
         guard !source.utf8.elementsEqual(formatted.utf8) else { return .unchanged }
 
         guard target.isCurrent, target.selectedRange == range, target.value == before else {
-            return .copyAvailable(formatted, reason: "复制后焦点或选区发生变化。")
+            return fallbackCopyOutcome(for: formatted, reason: "复制后焦点或选区发生变化")
         }
         guard target.canPasteAfterCopy else {
             return readOnlyOutcome(for: formatted)
@@ -176,20 +179,19 @@ final class SelectionFormatter {
         let board = NSPasteboard.general
         guard CGPreflightPostEventAccess(), let snapshot = ClipboardSnapshot(board),
               target.selectedText?.utf8.elementsEqual(source.utf8) == true else {
-            return .copyAvailable(formatted, reason: "此编辑器无法直接替换选区。")
+            return fallbackCopyOutcome(for: formatted, reason: "无法直接替换选区")
         }
         return await writePaste(formatted, replacing: source, in: target, snapshot: snapshot, count: snapshot.changeCount)
     }
 
-    /// 发送一次粘贴按键。能够从控件回读时用完整文本核对结果，否则报告写入待确认。
-    /// 保留新的外部剪贴板内容。恢复前留出目标应用读取剪贴板的时间。
+    /// 发送一次粘贴按键。若控件暴露完整文本则校验替换结果，否则留出目标应用读取剪贴板的时间后视为已触发替换。
+    /// 若可明确观测到控件全文在粘贴后完全未变化，则将结果写入剪贴板并提示用户直接粘贴。
     private func writePaste(
         _ formatted: String, replacing source: String,
         in target: Target, snapshot: ClipboardSnapshot, count: Int,
         fromCopy: Bool = false, initialRangeMatches: Bool = false
     ) async -> SelectionOutcome {
         let board = NSPasteboard.general
-        let reason = "无法安全写回当前选区。"
         let range = target.selectedRange
         let before = target.value
         func selectionStillMatches() -> Bool {
@@ -209,45 +211,57 @@ final class SelectionFormatter {
               !fromCopy || snapshot.copiedText(from: board, changeCount: count)?.utf8.elementsEqual(source.utf8) == true,
               board.changeCount == count,
               let paste = KeyStroke(virtualKey: 9), !Task.isCancelled else {
-            return .copyAvailable(formatted, reason: reason)
+            return fallbackCopyOutcome(for: formatted, reason: "无法直接替换选区")
         }
 
         await waitForNonCommandModifiersRelease(in: target)
         guard target.isCurrent, target.selectedRange == range, target.value == before,
               selectionStillMatches(), board.changeCount == count, !Task.isCancelled else {
-            return .copyAvailable(formatted, reason: reason)
+            return fallbackCopyOutcome(for: formatted, reason: "选区或焦点有变化")
         }
 
         let expected = range?.replacingSelection(source, with: formatted, in: before)
 
         let temporary = NSPasteboardItem()
         guard temporary.setString(formatted, forType: .string) else {
-            return .copyAvailable(formatted, reason: reason)
+            return fallbackCopyOutcome(for: formatted, reason: "无法准备粘贴内容")
         }
         // 剪贴板管理器支持该约定时可略过临时粘贴内容。
         _ = temporary.setData(Data(), forType: NSPasteboard.PasteboardType("org.nspasteboard.TransientType"))
-        guard board.changeCount == count else { return .copyAvailable(formatted, reason: reason) }
+        guard board.changeCount == count else {
+            return fallbackCopyOutcome(for: formatted, reason: "剪贴板内容有变化")
+        }
         let clearedCount = board.clearContents()
         guard board.writeObjects([temporary]) else {
             _ = snapshot.restoreIfOwned(board, changeCount: clearedCount)
-            return .copyAvailable(formatted, reason: reason)
+            return fallbackCopyOutcome(for: formatted, reason: "无法写入临时粘贴板")
         }
         let ownedCount = board.changeCount
         defer { _ = snapshot.restoreIfOwned(board, changeCount: ownedCount) }
         guard target.selectedRange == range, target.value == before,
               selectionStillMatches(), (fromCopy ? target.canPasteAfterCopy : target.canReplaceSelection),
               target.isCurrent, board.changeCount == ownedCount, !Task.isCancelled else {
-            return .copyAvailable(formatted, reason: reason)
+            return fallbackCopyOutcome(for: formatted, reason: "选区或焦点有变化")
         }
 
         paste.post()
-        let deadline = ContinuousClock.now.advanced(by: .milliseconds(500))
+        let waitDuration: Duration = expected != nil ? .milliseconds(500) : .milliseconds(350)
+        let deadline = ContinuousClock.now.advanced(by: waitDuration)
         while ContinuousClock.now < deadline, !Task.isCancelled, board.changeCount == ownedCount {
-            if let expected, target.isCurrent, target.value?.utf8.elementsEqual(expected.utf8) == true { return .replaced }
+            if let expected, target.isCurrent, target.value?.utf8.elementsEqual(expected.utf8) == true {
+                return .replaced
+            }
             try? await Task.sleep(for: .milliseconds(20))
         }
-        if let expected, target.isCurrent, target.value?.utf8.elementsEqual(expected.utf8) == true { return .replaced }
-        return .writeUnconfirmed(formatted, reason: "已尝试粘贴。请检查选中的文本是否已替换。")
+        if let expected {
+            if target.isCurrent, target.value?.utf8.elementsEqual(expected.utf8) == true {
+                return .replaced
+            }
+            if target.isUnchanged(value: before, selectedText: source) {
+                return fallbackCopyOutcome(for: formatted, reason: "未能直接替换")
+            }
+        }
+        return .replaced
     }
 
     static func copyResultToClipboard(_ formatted: String, on board: NSPasteboard = .general) -> Bool {
@@ -256,10 +270,14 @@ final class SelectionFormatter {
     }
 
     private func readOnlyOutcome(for formatted: String) -> SelectionOutcome {
+        fallbackCopyOutcome(for: formatted, reason: "当前为只读区域")
+    }
+
+    private func fallbackCopyOutcome(for formatted: String, reason: String) -> SelectionOutcome {
         if Self.copyResultToClipboard(formatted) {
-            return .copiedToClipboard("当前为只读区域，已格式化并复制到剪贴板，请在可编辑区域直接粘贴（⌘V）。")
+            return .copiedToClipboard("\(reason)，已复制到剪贴板，请在可编辑区域直接粘贴（⌘V）。")
         }
-        return .copyAvailable(formatted, reason: "当前选区为只读，无法自动写入剪贴板，请手动复制。")
+        return .failure("未能写入剪贴板，请重试。")
     }
 
     static func selectionStillMatches(

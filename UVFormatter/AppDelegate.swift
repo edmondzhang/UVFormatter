@@ -17,7 +17,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var settings: SettingsWindow?
     private var item: NSStatusItem?
     private var feedback: NSPanel?
-    private var result: String?
     private var formatting = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -42,7 +41,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let saved = UserDefaults.standard.data(forKey: "formatShortcut")
             .flatMap { try? PropertyListDecoder().decode(HotKey.self, from: $0) } ?? .standard
         if registration.register(saved) != noErr {
-            showFeedback("无法注册 \(saved.display)，请在设置中更换快捷键。", result: nil)
+            showToast("无法注册 \(saved.display)，请在设置中更换快捷键。", kind: .warning)
         }
         if !UserDefaults.standard.bool(forKey: "didOpenSettings") {
             UserDefaults.standard.set(true, forKey: "didOpenSettings")
@@ -73,19 +72,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func checkUpdates() {
         guard let updater else {
-            showFeedback("这个构建没有配置签名更新。", result: nil)
+            showToast("这个构建没有配置签名更新。", kind: .info)
             return
         }
         NSApp.activate()
         updater.checkForUpdates(nil)
     }
 
-    /// Runs one replacement at a time. A previous manual-copy result expires on a new invocation.
+    /// Runs one replacement at a time.
     private func format() {
         guard !formatting else { return }
         feedback?.close()
         feedback = nil
-        result = nil
         if let local = settings?.formatSample() {
             display(local)
             return
@@ -98,95 +96,127 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    private enum ToastKind {
+        case info
+        case copied
+        case warning
+
+        var symbolName: String {
+            switch self {
+            case .info: return "checkmark.circle.fill"
+            case .copied: return "doc.on.clipboard.fill"
+            case .warning: return "exclamationmark.triangle.fill"
+            }
+        }
+
+        var tintColor: NSColor {
+            switch self {
+            case .info: return .systemGreen
+            case .copied: return .controlAccentColor
+            case .warning: return .systemOrange
+            }
+        }
+    }
+
     private func display(_ outcome: SelectionOutcome) {
         switch outcome {
         case .replaced:
             // Keep editing focus and let the visible document confirm success.
             break
         case .unchanged:
-            showFeedback("选区已符合格式。", result: nil)
-        case let .failure(reason), let .copiedToClipboard(reason):
-            showFeedback(reason, result: nil)
-        case let .copyAvailable(value, reason), let .writeUnconfirmed(value, reason):
-            showFeedback(reason, result: value)
+            showToast("选区已符合格式。", kind: .info)
+        case let .copiedToClipboard(message):
+            showToast(message, kind: .copied)
+        case let .failure(reason):
+            showToast(reason, kind: .warning)
         }
     }
 
-    /// Presents a short message near the mouse pointer without moving focus away from the editor.
-    private func showFeedback(_ message: String, result: String?) {
+    /// Presents a compact HUD toast near the mouse pointer and dismisses it automatically within 2 seconds.
+    private func showToast(_ message: String, kind: ToastKind) {
         feedback?.close()
-        self.result = result
-        let panelWidth: CGFloat = 356
-        let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: panelWidth, height: 72),
-                            styleMask: [.nonactivatingPanel, .fullSizeContentView, .borderless],
-                            backing: .buffered, defer: false)
-        panel.level = .floating
-        panel.hidesOnDeactivate = false
-        panel.isReleasedWhenClosed = false
-        panel.hasShadow = true
-        panel.backgroundColor = .windowBackgroundColor
-        panel.collectionBehavior = [.transient, .canJoinAllSpaces, .fullScreenAuxiliary]
 
-        let text = NSTextField(wrappingLabelWithString: message)
-        text.preferredMaxLayoutWidth = panelWidth - 32
-        text.setAccessibilityLabel(message)
-        let row = NSStackView()
-        if result != nil {
-            let copy = NSButton(title: "复制结果", target: self, action: #selector(copyResult))
-            copy.setAccessibilityIdentifier("copy-formatting-result")
-            row.addArrangedSubview(copy)
-            let dismiss = NSButton(title: "关闭", target: self, action: #selector(dismissResult))
-            dismiss.setAccessibilityIdentifier("dismiss-formatting-result")
-            row.addArrangedSubview(dismiss)
-        }
-        let stack = NSStackView(views: result == nil ? [text] : [text, row])
-        stack.orientation = .vertical
-        stack.alignment = .leading
+        let maxTextWidth: CGFloat = 300
+        let label = NSTextField(wrappingLabelWithString: message)
+        label.font = .systemFont(ofSize: 12.5, weight: .medium)
+        label.textColor = .labelColor
+        label.maximumNumberOfLines = 4
+        label.lineBreakMode = .byTruncatingTail
+        label.setAccessibilityLabel(message)
+        let measured = label.sizeThatFits(NSSize(width: maxTextWidth, height: 140))
+        let textWidth = max(60, min(maxTextWidth, ceil(measured.width)))
+        label.preferredMaxLayoutWidth = textWidth
+
+        let iconView = NSImageView()
+        let config = NSImage.SymbolConfiguration(pointSize: 13.5, weight: .semibold)
+        iconView.image = NSImage(systemSymbolName: kind.symbolName, accessibilityDescription: nil)?
+            .withSymbolConfiguration(config)
+        iconView.contentTintColor = kind.tintColor
+        iconView.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            iconView.widthAnchor.constraint(equalToConstant: 16),
+            iconView.heightAnchor.constraint(equalToConstant: 16),
+        ])
+
+        let stack = NSStackView(views: [iconView, label])
+        stack.orientation = .horizontal
+        stack.alignment = .firstBaseline
         stack.spacing = 8
         stack.translatesAutoresizingMaskIntoConstraints = false
-        if let content = panel.contentView {
-            content.wantsLayer = true
-            content.layer?.cornerRadius = 8
-            content.addSubview(stack)
-            NSLayoutConstraint.activate([
-                stack.topAnchor.constraint(equalTo: content.topAnchor, constant: 13),
-                stack.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 16),
-                stack.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -16),
-                text.widthAnchor.constraint(equalTo: stack.widthAnchor),
-            ])
-            content.layoutSubtreeIfNeeded()
-            let height = max(result == nil ? 52 : 96, ceil(stack.fittingSize.height) + 26)
-            panel.setContentSize(NSSize(width: panelWidth, height: height))
-        }
+
+        let effect = NSVisualEffectView()
+        effect.material = .popover
+        effect.blendingMode = .behindWindow
+        effect.state = .active
+        effect.wantsLayer = true
+        effect.layer?.cornerRadius = 10
+        effect.layer?.masksToBounds = true
+        effect.layer?.borderWidth = 0.5
+        effect.layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.35).cgColor
+        effect.addSubview(stack)
+
+        NSLayoutConstraint.activate([
+            stack.topAnchor.constraint(equalTo: effect.topAnchor, constant: 10),
+            stack.bottomAnchor.constraint(equalTo: effect.bottomAnchor, constant: -10),
+            stack.leadingAnchor.constraint(equalTo: effect.leadingAnchor, constant: 14),
+            stack.trailingAnchor.constraint(equalTo: effect.trailingAnchor, constant: -14),
+            label.widthAnchor.constraint(equalToConstant: textWidth),
+        ])
+        effect.layoutSubtreeIfNeeded()
+        let size = effect.fittingSize
+
+        let panel = NSPanel(contentRect: NSRect(origin: .zero, size: size),
+                            styleMask: [.nonactivatingPanel, .borderless],
+                            backing: .buffered, defer: false)
+        panel.level = .floating
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = true
+        panel.hidesOnDeactivate = false
+        panel.isReleasedWhenClosed = false
+        panel.ignoresMouseEvents = true
+        panel.collectionBehavior = [.transient, .canJoinAllSpaces, .fullScreenAuxiliary]
+        panel.contentView = effect
+
         let mouse = NSEvent.mouseLocation
         if let frame = (NSScreen.screens.first { $0.frame.contains(mouse) } ?? NSScreen.main)?.visibleFrame {
-            let topLeft = ToastPosition.topLeft(forMouse: mouse, panelSize: panel.frame.size, in: frame)
-            panel.setFrameTopLeftPoint(topLeft)
+            panel.setFrameTopLeftPoint(ToastPosition.topLeft(forMouse: mouse, panelSize: size, in: frame))
         }
         panel.orderFrontRegardless()
         feedback = panel
-        if result == nil {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 3.5) { [weak self, weak panel] in
-                guard let panel, self?.feedback === panel else { return }
-                self?.dismissResult()
-            }
-        }
-    }
 
-    /// Writes the result to the general clipboard only when the user clicks Copy.
-    @objc private func copyResult() {
-        guard let result else { return }
-        NSPasteboard.general.clearContents()
-        if NSPasteboard.general.setString(result, forType: .string) {
-            showFeedback("已复制格式化结果。", result: nil)
-        } else {
-            showFeedback("无法写入剪贴板，请重试。", result: result)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) { [weak self, weak panel] in
+            guard let panel, self?.feedback === panel else { return }
+            NSAnimationContext.runAnimationGroup({ context in
+                context.duration = 0.2
+                panel.animator().alphaValue = 0
+            }, completionHandler: { [weak self, weak panel] in
+                Task { @MainActor in
+                    guard let panel, self?.feedback === panel else { return }
+                    panel.close()
+                    self?.feedback = nil
+                }
+            })
         }
-    }
-
-    @objc private func dismissResult() {
-        feedback?.close()
-        feedback = nil
-        result = nil
     }
 }
