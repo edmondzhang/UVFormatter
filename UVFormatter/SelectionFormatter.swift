@@ -5,6 +5,7 @@ enum SelectionOutcome {
     case replaced
     case unchanged
     case failure(String)
+    case copiedToClipboard(String)
     case copyAvailable(String, reason: String)
     case writeUnconfirmed(String, reason: String)
 }
@@ -42,7 +43,7 @@ final class SelectionFormatter {
         guard !source.utf8.elementsEqual(formatted.utf8) else { return .unchanged }
 
         guard target.canReplaceSelection else {
-            return .copyAvailable(formatted, reason: "当前选区可读取，无法确认可编辑。")
+            return readOnlyOutcome(for: formatted)
         }
         let before = target.value
         let expected = range?.replacingSelection(source, with: formatted, in: before)
@@ -129,6 +130,9 @@ final class SelectionFormatter {
         guard target.isCurrent, target.selectedRange == range, target.value == before else {
             return .copyAvailable(formatted, reason: "复制后焦点或选区发生变化。")
         }
+        guard target.canPasteAfterCopy else {
+            return readOnlyOutcome(for: formatted)
+        }
         return await writePaste(formatted, replacing: source, in: target, snapshot: snapshot,
                                 count: copiedCount, fromCopy: true, initialRangeMatches: confirmsRange)
     }
@@ -198,8 +202,10 @@ final class SelectionFormatter {
                 initialRangeMatches: initialRangeMatches
             )
         }
-        guard (fromCopy ? target.canPasteAfterCopy : target.canReplaceSelection),
-              target.isCurrent, selectionStillMatches(),
+        guard (fromCopy ? target.canPasteAfterCopy : target.canReplaceSelection) else {
+            return readOnlyOutcome(for: formatted)
+        }
+        guard target.isCurrent, selectionStillMatches(),
               !fromCopy || snapshot.copiedText(from: board, changeCount: count)?.utf8.elementsEqual(source.utf8) == true,
               board.changeCount == count,
               let paste = KeyStroke(virtualKey: 9), !Task.isCancelled else {
@@ -242,6 +248,18 @@ final class SelectionFormatter {
         }
         if let expected, target.isCurrent, target.value?.utf8.elementsEqual(expected.utf8) == true { return .replaced }
         return .writeUnconfirmed(formatted, reason: "已尝试粘贴。请检查选中的文本是否已替换。")
+    }
+
+    static func copyResultToClipboard(_ formatted: String, on board: NSPasteboard = .general) -> Bool {
+        board.clearContents()
+        return board.setString(formatted, forType: .string)
+    }
+
+    private func readOnlyOutcome(for formatted: String) -> SelectionOutcome {
+        if Self.copyResultToClipboard(formatted) {
+            return .copiedToClipboard("当前为只读区域，已格式化并复制到剪贴板，请在可编辑区域直接粘贴（⌘V）。")
+        }
+        return .copyAvailable(formatted, reason: "当前选区为只读，无法自动写入剪贴板，请手动复制。")
     }
 
     static func selectionStillMatches(
@@ -318,6 +336,35 @@ private struct KeyStroke {
     func post() {
         down.post(tap: .cgSessionEventTap)
         up.post(tap: .cgSessionEventTap)
+    }
+}
+
+enum ToastPosition {
+    /// Computes the top-left origin near the mouse cursor while staying within `visibleFrame`.
+    static func topLeft(forMouse mouse: NSPoint, panelSize: NSSize, in visibleFrame: NSRect) -> NSPoint {
+        let padding: CGFloat = 8
+        let offsetX: CGFloat = 14
+        let offsetY: CGFloat = 16
+
+        let minX = visibleFrame.minX + padding
+        let maxX = max(minX, visibleFrame.maxX - panelSize.width - padding)
+        let x: CGFloat
+        if mouse.x + offsetX + panelSize.width <= visibleFrame.maxX - padding {
+            x = max(minX, mouse.x + offsetX)
+        } else {
+            x = min(maxX, max(minX, mouse.x - panelSize.width - offsetX))
+        }
+
+        let minTopY = visibleFrame.minY + panelSize.height + padding
+        let maxTopY = max(minTopY, visibleFrame.maxY - padding)
+        let preferredTopY = mouse.y - offsetY
+        let topY: CGFloat
+        if preferredTopY - panelSize.height >= visibleFrame.minY + padding {
+            topY = min(maxTopY, preferredTopY)
+        } else {
+            topY = min(maxTopY, max(minTopY, mouse.y + panelSize.height + offsetY))
+        }
+        return NSPoint(x: x, y: topY)
     }
 }
 

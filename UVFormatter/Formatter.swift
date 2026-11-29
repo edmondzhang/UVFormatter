@@ -5,6 +5,7 @@ enum FormatterDialect: String, Codable {
     case jsonc
     case json5
     case xml
+    case mysql
 }
 
 struct FormattedSelection {
@@ -64,6 +65,21 @@ enum Formatter {
             }
         }
 
+        if MySQLFormatter.looksLikeMySQL(input) {
+            var formatter = MySQLFormatter(input: input)
+            do {
+                let formatted = try formatter.format()
+                return FormattedSelection(text: hasBOM ? "\u{FEFF}" + formatted : formatted, dialect: .mysql)
+            } catch let failure as MySQLParseFailure {
+                throw issue(for: text, offset: failure.offset + (hasBOM ? bom.count : 0), dialect: .mysql,
+                            reason: failure.reason, candidates: failure.candidates)
+            } catch let error as FormatError {
+                throw issue(for: text, offset: 0, dialect: .mysql,
+                            reason: error.localizedDescription,
+                            candidates: ["检查 SQL 引号、括号和注释是否完整。"])
+            }
+        }
+
         var failures: [JSONFailure] = []
         for dialect in [FormatterDialect.json, .jsonc, .json5] {
             var formatter = JSONFormatter(input: input, dialect: dialect)
@@ -114,7 +130,7 @@ enum Formatter {
     }
 }
 
-private enum FormatError: LocalizedError {
+enum FormatError: LocalizedError {
     case empty
     case invalidJSON
     case invalidXML
@@ -124,7 +140,7 @@ private enum FormatError: LocalizedError {
     case resultTooLarge
     var errorDescription: String? {
         switch self {
-        case .empty: return "请先选中一段 JSON 或 XML。"
+        case .empty: return "请先选中一段 JSON、XML 或 MySQL。"
         case .invalidJSON: return "选区不是完整的有效 JSON。"
         case .invalidXML: return "XML 结构不完整或包含非法标记。"
         case .xmlDocumentType: return "选区包含 XML 文档类型声明，无法安全格式化。"
@@ -135,9 +151,10 @@ private enum FormatError: LocalizedError {
     }
 }
 
-private enum ASCII {
+enum ASCII {
     static let quote: UInt8 = 0x22
     static let apostrophe: UInt8 = 0x27
+    static let backtick: UInt8 = 0x60
     static let backslash: UInt8 = 0x5C
     static let objectStart: UInt8 = 0x7B
     static let objectEnd: UInt8 = 0x7D
@@ -145,6 +162,7 @@ private enum ASCII {
     static let arrayEnd: UInt8 = 0x5D
     static let colon: UInt8 = 0x3A
     static let comma: UInt8 = 0x2C
+    static let semicolon: UInt8 = 0x3B
     static let minus: UInt8 = 0x2D
     static let plus: UInt8 = 0x2B
     static let point: UInt8 = 0x2E
@@ -152,15 +170,23 @@ private enum ASCII {
     static let tagEnd: UInt8 = 0x3E
     static let slash: UInt8 = 0x2F
     static let asterisk: UInt8 = 0x2A
+    static let hash: UInt8 = 0x23
+    static let openParen: UInt8 = 0x28
+    static let closeParen: UInt8 = 0x29
 }
 
-private extension UInt8 {
+extension UInt8 {
     var isMarkupWhitespace: Bool { self == 0x20 || self == 0x09 || self == 0x0A || self == 0x0D }
     var isDigit: Bool { (0x30...0x39).contains(self) }
     var isHexDigit: Bool { isDigit || (0x41...0x46).contains(self) || (0x61...0x66).contains(self) }
+    var isSQLWhitespace: Bool { isMarkupWhitespace || self == 0x0B || self == 0x0C }
+    var isSQLIdentifierStart: Bool {
+        (0x41...0x5A).contains(self) || (0x61...0x7A).contains(self) || self == 0x5F || self == 0x24 || self >= 0x80
+    }
+    var isSQLIdentifierContinue: Bool { isSQLIdentifierStart || isDigit }
 }
 
-private struct IndentedOutput {
+struct IndentedOutput {
     private(set) var bytes: [UInt8] = []
     private static let maxBytes = 16 * 1024 * 1024
     static let maxDepth = 256
@@ -175,6 +201,12 @@ private struct IndentedOutput {
         bytes.append(contentsOf: source)
     }
 
+    mutating func append(_ text: String) throws {
+        let utf8 = Array(text.utf8)
+        guard utf8.count <= Self.maxBytes - bytes.count else { throw FormatError.resultTooLarge }
+        bytes.append(contentsOf: utf8)
+    }
+
     mutating func newline(depth: Int) throws {
         let spaces = 2 * depth
         while bytes.last == 0x20 { bytes.removeLast() }
@@ -184,6 +216,12 @@ private struct IndentedOutput {
         }
         guard spaces <= Self.maxBytes - bytes.count else { throw FormatError.resultTooLarge }
         bytes.append(contentsOf: repeatElement(0x20, count: spaces))
+    }
+
+    mutating func trimTrailingWhitespace() {
+        while let last = bytes.last, last == 0x20 || last == 0x0A {
+            bytes.removeLast()
+        }
     }
 }
 

@@ -105,18 +105,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             break
         case .unchanged:
             showFeedback("选区已符合格式。", result: nil)
-        case let .failure(reason):
+        case let .failure(reason), let .copiedToClipboard(reason):
             showFeedback(reason, result: nil)
         case let .copyAvailable(value, reason), let .writeUnconfirmed(value, reason):
             showFeedback(reason, result: value)
         }
     }
 
-    /// Presents a short message without moving focus away from the editor.
+    /// Presents a short message near the mouse pointer without moving focus away from the editor.
     private func showFeedback(_ message: String, result: String?) {
         feedback?.close()
         self.result = result
-        let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 356, height: result == nil ? 72 : 106),
+        let panelWidth: CGFloat = 356
+        let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: panelWidth, height: 72),
                             styleMask: [.nonactivatingPanel, .fullSizeContentView, .borderless],
                             backing: .buffered, defer: false)
         panel.level = .floating
@@ -127,6 +128,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         panel.collectionBehavior = [.transient, .canJoinAllSpaces, .fullScreenAuxiliary]
 
         let text = NSTextField(wrappingLabelWithString: message)
+        text.preferredMaxLayoutWidth = panelWidth - 32
         text.setAccessibilityLabel(message)
         let row = NSStackView()
         if result != nil {
@@ -143,6 +145,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         stack.spacing = 8
         stack.translatesAutoresizingMaskIntoConstraints = false
         if let content = panel.contentView {
+            content.wantsLayer = true
+            content.layer?.cornerRadius = 8
             content.addSubview(stack)
             NSLayoutConstraint.activate([
                 stack.topAnchor.constraint(equalTo: content.topAnchor, constant: 13),
@@ -150,14 +154,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 stack.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -16),
                 text.widthAnchor.constraint(equalTo: stack.widthAnchor),
             ])
+            content.layoutSubtreeIfNeeded()
+            let height = max(result == nil ? 52 : 96, ceil(stack.fittingSize.height) + 26)
+            panel.setContentSize(NSSize(width: panelWidth, height: height))
         }
-        if let frame = (NSScreen.screens.first { $0.frame.contains(NSEvent.mouseLocation) } ?? NSScreen.main)?.visibleFrame {
-            panel.setFrameTopLeftPoint(NSPoint(x: frame.maxX - panel.frame.width - 18, y: frame.maxY - 16))
+        let mouse = NSEvent.mouseLocation
+        if let frame = (NSScreen.screens.first { $0.frame.contains(mouse) } ?? NSScreen.main)?.visibleFrame {
+            let topLeft = ToastPosition.topLeft(forMouse: mouse, panelSize: panel.frame.size, in: frame)
+            panel.setFrameTopLeftPoint(topLeft)
         }
         panel.orderFrontRegardless()
         feedback = panel
         if result == nil {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self, weak panel] in
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3.5) { [weak self, weak panel] in
                 guard let panel, self?.feedback === panel else { return }
                 self?.dismissResult()
             }

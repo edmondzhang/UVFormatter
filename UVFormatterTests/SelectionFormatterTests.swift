@@ -142,4 +142,26 @@ final class SelectionFormatterTests: XCTestCase {
             )
         )
     }
+
+    @MainActor
+    func testCopyResultToClipboardWritesFormattedText() {
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        XCTAssertTrue(board.setString("before", forType: .string))
+        XCTAssertTrue(SelectionFormatter.copyResultToClipboard("{\n  \"a\": 1\n}", on: board))
+        XCTAssertEqual(board.string(forType: .string), "{\n  \"a\": 1\n}")
+    }
+
+    func testToastPositionFollowsMouseAndStaysInsideScreenBounds() {
+        let screen = NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let size = NSSize(width: 356, height: 72)
+
+        let middle = ToastPosition.topLeft(forMouse: NSPoint(x: 500, y: 500), panelSize: size, in: screen)
+        XCTAssertEqual(middle, NSPoint(x: 514, y: 484))
+
+        let bottomRight = ToastPosition.topLeft(forMouse: NSPoint(x: 1430, y: 15), panelSize: size, in: screen)
+        XCTAssertLessThanOrEqual(bottomRight.x + size.width, screen.maxX - 8)
+        XCTAssertGreaterThanOrEqual(bottomRight.y - size.height, screen.minY + 8)
+        XCTAssertLessThanOrEqual(bottomRight.y, screen.maxY - 8)
+    }
 }

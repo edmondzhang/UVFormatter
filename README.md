@@ -1,6 +1,6 @@
 # UVFormatter
 
-UVFormatter 是一个 macOS 菜单栏工具。选中完整的 JSON、JSONC、JSON5 或 XML，按全局快捷键，即可在当前位置加缩进和换行。格式化在本机完成。
+UVFormatter 是一个 macOS 菜单栏工具。选中完整的 JSON、JSONC、JSON5、XML 或 MySQL 语句，按全局快捷键，即可在当前位置加缩进和换行。格式化在本机完成。
 
 ## 使用
 
@@ -36,6 +36,16 @@ xcodebuild test -project UVFormatter.xcodeproj -scheme UVFormatter \
   -destination 'platform=macOS' -onlyUsePackageVersionsFromResolvedFile \
   CODE_SIGNING_ALLOWED=NO
 ```
+
+### 本地试用 DMG 打包
+
+生成带「应用程序」快捷方式和《试用安装说明.txt》的本地试用镜像（默认按构建日期和当天编译轮次命名，输出至 `.build/UVFormatter-preview-YYYYMMDD.N.dmg`，同时将 `YYYYMMDD.N` 写入应用 `CFBundleVersion`）：
+
+```sh
+bash scripts/package-dmg.sh
+```
+
+若本机未配置 `Developer ID Application` 公证签名，试用包将使用本机开发证书（或 ad-hoc）签名。临时分发给同事试用时，对方将 `UVFormatter.app` 拖入「应用程序」后，若被 Gatekeeper 拦截，可在「系统设置 → 隐私与安全性」点击「仍要打开」，或在终端执行 `xattr -dr com.apple.quarantine /Applications/UVFormatter.app`，随后在「辅助功能」中授予权限即可使用（详细步骤已随附在 DMG 内的 `试用安装说明.txt` 中）。
 
 ## 发布
 
